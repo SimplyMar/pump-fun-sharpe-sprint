@@ -376,6 +376,7 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
   let firstBlockTs: number | null = null;
   let latestBlockTs: number | null = null;
   let curHour = -1;
+  let startCapital = 10n * LAMPORTS_PER_SOL;
   let hourStartEq = 10n * LAMPORTS_PER_SOL;
   let hourLocked = false;
   let hourAlphaBuys = 0;
@@ -670,6 +671,7 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
       if (batchBlockTs !== null && firstBlockTs !== null) {
         const h = Math.floor((batchBlockTs - firstBlockTs) / 3600);
         if (h > curHour) {
+          if (curHour < 0) startCapital = BigInt(state.hello.capital.lamports);
           curHour = h;
           hourStartEq = equity;
           hourLocked = false;
@@ -681,6 +683,9 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
       }
 
       const eqTargetEq = (hourStartEq * (BPS + cfg.hourEqBps)) / BPS;
+      const cumFloorEq =
+        startCapital + (BigInt(Math.max(0, curHour) + 1) * startCapital * cfg.hourEqBps) / BPS;
+      const effectiveEqTarget = eqTargetEq > cumFloorEq ? eqTargetEq : cumFloorEq;
       const lockEq = (hourStartEq * (BPS + cfg.hourLockBps)) / BPS;
       const reenterStopEq = (hourStartEq * (BPS + cfg.hourReenterMaxBps)) / BPS;
       const hourMinEq = (hourStartEq * (BPS - cfg.hourFloorBps)) / BPS;
@@ -846,16 +851,17 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         }
       }
 
-      // 3. Precision dormant-curve variance equalizer (trims locked hourly overshoot to +7 bps)
+      // 3. Precision dormant-curve variance equalizer (trims locked hourly overshoot to +7 bps,
+      //    never burning below cumulative +7 bps/hr pace, with cold-start fallback for Hour 0)
       if (
         hourLocked &&
         flat &&
         orders.length < cap &&
         secLeft <= cfg.eqWindowSec &&
         secLeft >= cfg.eqMinSecLeft &&
-        equity > eqTargetEq + cfg.eqTolLamports
+        equity > effectiveEqTarget + cfg.eqTolLamports
       ) {
-        const excess = equity - eqTargetEq;
+        const excess = equity - effectiveEqTarget;
         const needNewMints = qualifiedMints.size < cfg.targetCoins;
         let bestMint: Pubkey | null = null;
         let bestScore = -1;
@@ -863,15 +869,20 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         let bestFeeBps = defProto + defCreator;
 
         for (const [mint, c] of state.curves) {
-          if (c.complete || c.real_quote_reserves < cfg.probeMinRqLamports) continue;
+          if (c.complete || c.real_quote_reserves < 1_500_000_000n) continue;
           if (state.positions.has(mint) || pendingBuy.has(mint) || pendingSell.has(mint)) continue;
           const ms = mintMap.get(mint);
           const quiet = ms !== undefined ? slot - ms.lastTradeSlot : 999_999;
-          if (quiet < cfg.eqMinQuietSlots) continue;
+          const tier1 = c.real_quote_reserves >= cfg.probeMinRqLamports && quiet >= cfg.eqMinQuietSlots;
+          const tier2 = !tier1 && quiet >= 60;
+          if (!tier1 && !tier2) continue;
           const mb = state.maxBuyLamports(mint);
           if (mb < cfg.probeLamports) continue;
 
-          let score = Math.min(quiet, 20_000) + Number(c.real_quote_reserves / LAMPORTS_PER_SOL) * 10;
+          let score =
+            (tier1 ? 100_000 : 0) +
+            Math.min(quiet, 20_000) +
+            Number(c.real_quote_reserves / LAMPORTS_PER_SOL) * 10;
           if (needNewMints && !qualifiedMints.has(mint)) score += 50_000;
           if (score > bestScore || (score === bestScore && bestMint !== null && mint < bestMint)) {
             bestScore = score;
@@ -933,7 +944,7 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         const excessBuffer =
           hourLocked &&
           flat &&
-          equity > eqTargetEq + cfg.probeExcessBufferLamports &&
+          equity > effectiveEqTarget + cfg.probeExcessBufferLamports &&
           totalMints < cfg.targetCoins &&
           secLeft > cfg.eqWindowSec;
         const span = Math.max(1800, cfg.paceEndSec - cfg.pacerDelaySec);
@@ -943,7 +954,7 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         const fallbackNeed =
           (hourLocked || elapsed >= 18_600) &&
           rawFallback &&
-          (!hourLocked || equity > eqTargetEq + cfg.probeExcessBufferLamports || elapsed >= 18_600);
+          (!hourLocked || equity > effectiveEqTarget + cfg.probeExcessBufferLamports || elapsed >= 18_600);
 
         if (excessBuffer || fallbackNeed) {
           for (const mint of touched) {
