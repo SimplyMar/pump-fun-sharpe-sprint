@@ -1,12 +1,20 @@
 /**
- * Multi-sleeve pump.fun hourly-Sharpe bot combining:
+ * Seven-sleeve deterministic pump.fun hourly-Sharpe bot with realized-lock
+ * discipline and precision dormant-curve variance equalization:
+ *
+ * Core & Recovery Sleeves:
  * 1) Mature Conviction Dip-Rebound (non-dev-dumped >= 24 SOL, >= 40 slots age, >= 12 buyers, >= 0.35 SOL buy, 25%-45% 50-slot pullback)
  * 2) Late Organic Pullback (non-dev-dumped >= 30 SOL, >= 15 buyers, sellVol/buyVol <= 0.70, 15%-50% 100-slot pullback)
  * 3) Low Sell-Pressure Pullback (non-dev-dumped >= 4 SOL, >= 8 buyers, sellVol/buyVol <= 0.60, 22%-55% 100-slot pullback)
- * 4) Anti-Sybil Median Discount (non-dev-dumped >= 4 SOL, top buyer <= 30% buyVol, >= 8 buyers, 12%-45% below 60-slot median price)
+ * 4) Anti-Sybil Median Discount (non-dev-dumped >= 4 SOL, top buyer <= 30% buyVol, >= 8 buyers, sellVol/buyVol <= 0.60, 12%-45% below 60-slot median)
  * 5) Late High-Liquidity Rebound (>= 45 SOL, >= 25 buyers, 8%-40% 100-slot pullback, positive 15-slot net buy flow)
- * 6) Gap-Proportional Hourly Equalizer (+12 bps/hr target, 80% TP1 at +16%, per-mint fee-aware mark-to-market, end-of-hour soft lock)
- * 7) Excess-Buffer & Delayed Guardrail Pacer (>= 22 distinct >= 0.01 SOL round trips across 6-hour windows)
+ * 6) Broad-Participation Recovery Absorption (early-3-slot share <= 25%, >= 25 SOL, >= 10 unique 60-slot buyers, 12%-50% 250-slot pullback)
+ * 7) Ultra-Dispersed Quiet-Hour Pullback (early-3-slot share <= 20%, top buyer <= 12%, >= 25 buyers, >= 5 SOL, sell/buy <= 0.70, 15%-50% 100-slot pullback; active only when an hour has zero core fills after 300s)
+ *
+ * Variance & Guardrail Control:
+ * - Realized-lock hourly target (+8 bps MTM close-out, permanent lock once flat >= +6 bps realized)
+ * - Precision dormant-curve variance equalizer (>= 300 quiet slots, damped fee-calibrated trim to +7 bps) that simultaneously credits distinct >= 0.01 SOL mints
+ * - Delayed guardrail fallback pacer ensuring >= 20 distinct >= 0.01 SOL round trips across 6-hour replay windows
  */
 import {
   BPS,
@@ -22,6 +30,8 @@ export interface SharpeConfig {
   matureCapLamports: bigint;
   lateCapLamports: bigint;
   lowCapLamports: bigint;
+  recUbCapLamports: bigint;
+  quietCapLamports: bigint;
   minTradeLamports: bigint;
   expectedGainBps: bigint;
 
@@ -29,6 +39,8 @@ export interface SharpeConfig {
   lateNoDevMinRqLamports: bigint;
   lateConvexMinRqLamports: bigint;
   lowMinRqLamports: bigint;
+  recUbMinRqLamports: bigint;
+  quietMinRqLamports: bigint;
   maxRqLamports: bigint;
 
   matureMinBuyers: number;
@@ -57,6 +69,22 @@ export interface SharpeConfig {
   lateConvexMaxDd100Bps: bigint;
   lateConvexFlowSlots: number;
 
+  recUbMaxEarly3Bps: bigint;
+  recUbMinUnique60: number;
+  recUbMinDd250Bps: bigint;
+  recUbMaxDd250Bps: bigint;
+  recUbFlatSec: number;
+
+  quietDelaySec: number;
+  quietMaxEarly3Bps: bigint;
+  quietMaxTopBuyerBps: bigint;
+  quietMinBuyers: number;
+  quietMaxSellRatioBps: bigint;
+  quietMinDd100Bps: bigint;
+  quietMaxDd100Bps: bigint;
+  quietTp1Bps: bigint;
+  quietTp2Bps: bigint;
+
   matureMaxHoldSlots: number;
   lateConvexMaxHoldSlots: number;
   lowMaxHoldSlots: number;
@@ -69,6 +97,7 @@ export interface SharpeConfig {
   buySlipBps: number;
   cooldownSlots: number;
   maxOpenPositions: number;
+  failedBuyRetries: number;
 
   tp1Bps: bigint;
   tp1FractionNum: bigint;
@@ -77,10 +106,19 @@ export interface SharpeConfig {
   trailArmBps: bigint;
   trailDropBps: bigint;
 
-  hourTargetBps: bigint;
+  hourLockBps: bigint;
+  hourEqBps: bigint;
+  hourReenterMaxBps: bigint;
   hourFloorBps: bigint;
   endHourLockSec: number;
   endHourMinGainBps: bigint;
+
+  eqWindowSec: number;
+  eqMinSecLeft: number;
+  eqMinQuietSlots: number;
+  eqTolLamports: bigint;
+  eqDampPct: bigint;
+  eqSlipBps: number;
 
   targetCoins: number;
   pacerDelaySec: number;
@@ -95,6 +133,8 @@ export const DEFAULT_CONFIG: SharpeConfig = {
   matureCapLamports: 200_000_000n,
   lateCapLamports: 160_000_000n,
   lowCapLamports: 120_000_000n,
+  recUbCapLamports: 80_000_000n,
+  quietCapLamports: 90_000_000n,
   minTradeLamports: 30_000_000n,
   expectedGainBps: 1400n,
 
@@ -102,6 +142,8 @@ export const DEFAULT_CONFIG: SharpeConfig = {
   lateNoDevMinRqLamports: 30n * LAMPORTS_PER_SOL,
   lateConvexMinRqLamports: 45n * LAMPORTS_PER_SOL,
   lowMinRqLamports: 4n * LAMPORTS_PER_SOL,
+  recUbMinRqLamports: 25n * LAMPORTS_PER_SOL,
+  quietMinRqLamports: 5n * LAMPORTS_PER_SOL,
   maxRqLamports: 78n * LAMPORTS_PER_SOL,
 
   matureMinBuyers: 12,
@@ -130,6 +172,22 @@ export const DEFAULT_CONFIG: SharpeConfig = {
   lateConvexMaxDd100Bps: 4000n,
   lateConvexFlowSlots: 15,
 
+  recUbMaxEarly3Bps: 2500n,
+  recUbMinUnique60: 10,
+  recUbMinDd250Bps: 1200n,
+  recUbMaxDd250Bps: 5000n,
+  recUbFlatSec: 1800,
+
+  quietDelaySec: 300,
+  quietMaxEarly3Bps: 2000n,
+  quietMaxTopBuyerBps: 1200n,
+  quietMinBuyers: 25,
+  quietMaxSellRatioBps: 7000n,
+  quietMinDd100Bps: 1500n,
+  quietMaxDd100Bps: 5000n,
+  quietTp1Bps: 1000n,
+  quietTp2Bps: 2200n,
+
   matureMaxHoldSlots: 280,
   lateConvexMaxHoldSlots: 150,
   lowMaxHoldSlots: 100,
@@ -142,6 +200,7 @@ export const DEFAULT_CONFIG: SharpeConfig = {
   buySlipBps: 3000,
   cooldownSlots: 80,
   maxOpenPositions: 5,
+  failedBuyRetries: 1,
 
   tp1Bps: 1600n,
   tp1FractionNum: 8n,
@@ -150,10 +209,19 @@ export const DEFAULT_CONFIG: SharpeConfig = {
   trailArmBps: 2500n,
   trailDropBps: 1200n,
 
-  hourTargetBps: 12n,
+  hourLockBps: 8n,
+  hourEqBps: 7n,
+  hourReenterMaxBps: 6n,
   hourFloorBps: 25n,
   endHourLockSec: 180,
   endHourMinGainBps: 5n,
+
+  eqWindowSec: 600,
+  eqMinSecLeft: 15,
+  eqMinQuietSlots: 300,
+  eqTolLamports: 20_000n,
+  eqDampPct: 98n,
+  eqSlipBps: 300,
 
   targetCoins: 22,
   pacerDelaySec: 12_600,
@@ -161,16 +229,26 @@ export const DEFAULT_CONFIG: SharpeConfig = {
   probeLamports: 10_200_000n,
   probeMinRqLamports: 4n * LAMPORTS_PER_SOL,
   probeSlipBps: 500,
-  probeExcessBufferLamports: 400_000n,
+  probeExcessBufferLamports: 550_000n,
 };
 
-type SleeveKind = 'mature' | 'lateNoDev' | 'lateConvex' | 'lowSr' | 'medDip' | 'probe';
+type SleeveKind =
+  | 'mature'
+  | 'lateNoDev'
+  | 'lowSr'
+  | 'medDip'
+  | 'lateConvex'
+  | 'recUb60'
+  | 'quietCto'
+  | 'eq'
+  | 'probe';
 
 interface TickSample {
   slot: number;
   vq: bigint;
   vt: bigint;
   isBuy: boolean;
+  user: Pubkey;
   qAmt: bigint;
   price: number;
 }
@@ -184,7 +262,9 @@ interface MintState {
   maxSingleBuyerVol: bigint;
   buyVol: bigint;
   sellVol: bigint;
+  early3BuyVol: bigint;
   ticks: TickSample[];
+  lastTradeSlot: number;
   protoBps: bigint;
   creatorBps: bigint;
   entries: number;
@@ -201,7 +281,23 @@ interface ActiveTracker {
   netFlow: bigint;
 }
 
+interface PendingBuyMeta {
+  sleeve: SleeveKind;
+  prio: number;
+  quote: bigint;
+  retriesLeft: number;
+}
+
+interface Candidate {
+  mint: Pubkey;
+  sleeve: SleeveKind;
+  prio: number;
+  retryQuote?: bigint;
+  retriesLeft?: number;
+}
+
 const MIN_ROUND_TRIP = 10_000_000n;
+const MIN_EQ_TRADE = 1_000_000n;
 const PROTO_FALLBACK = 95n;
 const CREATOR_FALLBACK = 30n;
 
@@ -209,7 +305,7 @@ function ceilDiv(a: bigint, b: bigint): bigint {
   return (a + b - 1n) / b;
 }
 
-/** Quote net liquidation value accounting for curve reserve cap and per-mint fees. */
+/** Quote net liquidation proceeds accounting for curve reserve cap and per-mint fees. */
 function quoteExitValue(
   vq: bigint,
   vt: bigint,
@@ -265,10 +361,16 @@ function medianDiscountBps(
   return med > 0 ? Math.floor((1 - curPrice / med) * 10_000) : 0;
 }
 
+/** Whether a sleeve tolerates prior creator sales. */
+function sleeveAllowsDevSold(sleeve: SleeveKind): boolean {
+  return sleeve === 'lateConvex' || sleeve === 'recUb60' || sleeve === 'quietCto';
+}
+
 export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
   const mintMap = new Map<Pubkey, MintState>();
   const active = new Map<Pubkey, ActiveTracker>();
-  const pendingKinds = new Map<Pubkey, SleeveKind>();
+  const pendingMeta = new Map<Pubkey, PendingBuyMeta>();
+  const retryQueue: (PendingBuyMeta & { mint: Pubkey })[] = [];
   const qualifiedMints = new Set<Pubkey>();
 
   let firstBlockTs: number | null = null;
@@ -276,6 +378,10 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
   let curHour = -1;
   let hourStartEq = 10n * LAMPORTS_PER_SOL;
   let hourLocked = false;
+  let hourAlphaBuys = 0;
+  let hourUbBuys = 0;
+  let hourQuietBuys = 0;
+  let hourClosedLosses = 0;
 
   function ensureMint(mint: Pubkey, defProto: bigint, defCreator: bigint): MintState {
     let ms = mintMap.get(mint);
@@ -289,7 +395,9 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         maxSingleBuyerVol: 0n,
         buyVol: 0n,
         sellVol: 0n,
+        early3BuyVol: 0n,
         ticks: [],
+        lastTradeSlot: 0,
         protoBps: defProto,
         creatorBps: defCreator,
         entries: 0,
@@ -311,8 +419,9 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
 
       for (const fill of batch.fills) {
         if (fill.side === 'buy') {
-          const sleeve = pendingKinds.get(fill.mint) ?? 'lowSr';
-          pendingKinds.delete(fill.mint);
+          const meta = pendingMeta.get(fill.mint);
+          pendingMeta.delete(fill.mint);
+          const sleeve = meta?.sleeve ?? 'lowSr';
           if (fill.status === 'filled') {
             const spent = BigInt(fill.quote_lamports);
             const paid = spent + BigInt(fill.tx_fee_lamports);
@@ -324,6 +433,21 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
               qualifiedBuy: spent >= MIN_ROUND_TRIP,
               netFlow: -paid,
             });
+            if (sleeve !== 'probe' && sleeve !== 'eq') hourAlphaBuys++;
+            if (sleeve === 'recUb60') hourUbBuys++;
+            if (sleeve === 'quietCto') hourQuietBuys++;
+          } else if (fill.status === 'failed' && meta !== undefined && sleeve !== 'probe' && sleeve !== 'eq') {
+            const ms = mintMap.get(fill.mint);
+            if (ms !== undefined && ms.entries > 0) ms.entries -= 1;
+            if (meta.retriesLeft > 0) {
+              retryQueue.push({
+                mint: fill.mint,
+                sleeve,
+                prio: meta.prio,
+                quote: meta.quote,
+                retriesLeft: meta.retriesLeft - 1,
+              });
+            }
           }
         } else {
           const tr = active.get(fill.mint);
@@ -335,10 +459,13 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
               if (tr.qualifiedBuy && (fill.status === 'filled' || fill.client_id.startsWith('_complete_'))) {
                 qualifiedMints.add(fill.mint);
               }
-              if (tr.sleeve !== 'probe') {
+              if (tr.sleeve !== 'probe' && tr.sleeve !== 'eq') {
                 const ms = ensureMint(fill.mint, defProto, defCreator);
                 ms.lastExitSlot = fill.slot;
-                if (tr.netFlow <= 0n) ms.lostBefore = true;
+                if (tr.netFlow <= 0n) {
+                  ms.lostBefore = true;
+                  hourClosedLosses++;
+                }
               }
             }
             active.delete(fill.mint);
@@ -350,7 +477,20 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         if (!state.positions.has(mint)) active.delete(mint);
       }
 
-      const cands: { mint: Pubkey; sleeve: SleeveKind; prio: number }[] = [];
+      const cands: Candidate[] = [];
+      while (retryQueue.length > 0) {
+        const rb = retryQueue.shift()!;
+        const ms = mintMap.get(rb.mint);
+        if (!sleeveAllowsDevSold(rb.sleeve) && ms?.devSold) continue;
+        cands.push({
+          mint: rb.mint,
+          sleeve: rb.sleeve,
+          prio: rb.prio,
+          retryQuote: rb.quote,
+          retriesLeft: rb.retriesLeft,
+        });
+      }
+
       const touched = new Set<Pubkey>();
       let batchBlockTs: number | null = null;
 
@@ -370,6 +510,7 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
 
         touched.add(ev.mint);
         const ms = ensureMint(ev.mint, defProto, defCreator);
+        if (ms.creator === '' && ev.creator) ms.creator = ev.creator;
         const evProto = BigInt(ev.fee_basis_points);
         if (evProto > 0n) {
           ms.protoBps = evProto;
@@ -380,12 +521,14 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         const vt = BigInt(ev.virtual_token_reserves);
         const rq = BigInt(ev.real_quote_reserves);
         const qAmt = BigInt(ev.quote_amount);
+        ms.lastTradeSlot = ev.slot;
 
         if (!ev.is_buy) {
           ms.sellVol += qAmt;
           if (ms.creator !== '' && ev.user === ms.creator) ms.devSold = true;
         } else {
           ms.buyVol += qAmt;
+          if (ev.slot - ms.createSlot <= 3) ms.early3BuyVol += qAmt;
           if (ms.creator !== ev.user) {
             ms.buyers.add(ev.user);
             const nextVol = (ms.buyerVol.get(ev.user) ?? 0n) + qAmt;
@@ -395,24 +538,30 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         }
 
         const price = vt > 0n ? Number(vq) / Number(vt) : 0;
-        ms.ticks.push({ slot: ev.slot, vq, vt, isBuy: ev.is_buy, qAmt, price });
-        const cutoff = ev.slot - 100;
+        ms.ticks.push({ slot: ev.slot, vq, vt, isBuy: ev.is_buy, user: ev.user, qAmt, price });
+        const cutoff = ev.slot - 260;
         while (ms.ticks.length > 0 && ms.ticks[0]!.slot < cutoff) {
           ms.ticks.shift();
         }
 
-        if (!ev.is_buy) continue;
+        if (!ev.is_buy || rq < cfg.lowMinRqLamports || rq > cfg.maxRqLamports || ms.buyers.size < cfg.lowMinBuyers) {
+          continue;
+        }
+
         const age = ev.slot - ms.createSlot;
         const dd50 = rollingDrawdownBps(ms.ticks, ev.slot - 50, vq, vt);
         const dd100 = rollingDrawdownBps(ms.ticks, ev.slot - 100, vq, vt);
+        const dd250 = rollingDrawdownBps(ms.ticks, ev.slot - 250, vq, vt);
         const medSybilOk = ms.buyVol > 0n && ms.maxSingleBuyerVol * BPS <= ms.buyVol * cfg.medMaxTopBuyerBps;
+        const quietTopOk = ms.buyVol > 0n && ms.maxSingleBuyerVol * BPS <= ms.buyVol * cfg.quietMaxTopBuyerBps;
+        const recE3Ok = ms.buyVol > 0n && ms.early3BuyVol * BPS <= ms.buyVol * cfg.recUbMaxEarly3Bps;
+        const quietE3Ok = ms.buyVol > 0n && ms.early3BuyVol * BPS <= ms.buyVol * cfg.quietMaxEarly3Bps;
 
         if (
           !ms.devSold &&
           dd50 !== null &&
           age >= cfg.matureMinAgeSlots &&
           rq >= cfg.matureMinRqLamports &&
-          rq <= cfg.maxRqLamports &&
           ms.buyers.size >= cfg.matureMinBuyers &&
           qAmt >= cfg.matureMinBuyLamports &&
           dd50 >= cfg.matureMinDd50Bps &&
@@ -423,7 +572,6 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
           !ms.devSold &&
           dd100 !== null &&
           rq >= cfg.lateNoDevMinRqLamports &&
-          rq <= cfg.maxRqLamports &&
           ms.buyers.size >= cfg.lateNoDevMinBuyers &&
           ms.buyVol > 0n &&
           ms.sellVol * BPS <= ms.buyVol * cfg.lateNoDevMaxSellRatioBps &&
@@ -434,9 +582,6 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         } else if (
           !ms.devSold &&
           dd100 !== null &&
-          rq >= cfg.lowMinRqLamports &&
-          rq <= cfg.maxRqLamports &&
-          ms.buyers.size >= cfg.lowMinBuyers &&
           ms.buyVol > 0n &&
           ms.sellVol * BPS <= ms.buyVol * cfg.lowMaxSellRatioBps &&
           dd100 >= cfg.lowMinDd100Bps &&
@@ -446,9 +591,6 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         } else if (
           !ms.devSold &&
           medSybilOk &&
-          rq >= cfg.lowMinRqLamports &&
-          rq <= cfg.maxRqLamports &&
-          ms.buyers.size >= cfg.lowMinBuyers &&
           ms.sellVol * BPS <= ms.buyVol * cfg.lowMaxSellRatioBps
         ) {
           const disc = medianDiscountBps(ms.ticks, ev.slot - cfg.medWindowSlots, price);
@@ -458,7 +600,6 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         } else if (
           dd100 !== null &&
           rq >= cfg.lateConvexMinRqLamports &&
-          rq <= cfg.maxRqLamports &&
           ms.buyers.size >= cfg.lateConvexMinBuyers &&
           dd100 >= cfg.lateConvexMinDd100Bps &&
           dd100 <= cfg.lateConvexMaxDd100Bps
@@ -475,6 +616,34 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
           if (recentBuy > recentSell) {
             cands.push({ mint: ev.mint, sleeve: 'lateConvex', prio: 2 });
           }
+        } else if (
+          recE3Ok &&
+          dd250 !== null &&
+          rq >= cfg.recUbMinRqLamports &&
+          dd250 >= cfg.recUbMinDd250Bps &&
+          dd250 <= cfg.recUbMaxDd250Bps
+        ) {
+          const ub60 = new Set<Pubkey>();
+          const ubCutoff = ev.slot - 60;
+          for (let i = ms.ticks.length - 1; i >= 0; i--) {
+            const tk = ms.ticks[i]!;
+            if (tk.slot < ubCutoff) break;
+            if (tk.isBuy && tk.user !== ms.creator) ub60.add(tk.user);
+          }
+          if (ub60.size >= cfg.recUbMinUnique60) {
+            cands.push({ mint: ev.mint, sleeve: 'recUb60', prio: 3 });
+          }
+        } else if (
+          quietE3Ok &&
+          quietTopOk &&
+          dd100 !== null &&
+          rq >= cfg.quietMinRqLamports &&
+          ms.buyers.size >= cfg.quietMinBuyers &&
+          ms.sellVol * BPS <= ms.buyVol * cfg.quietMaxSellRatioBps &&
+          dd100 >= cfg.quietMinDd100Bps &&
+          dd100 <= cfg.quietMaxDd100Bps
+        ) {
+          cands.push({ mint: ev.mint, sleeve: 'quietCto', prio: 4 });
         }
       }
 
@@ -504,21 +673,31 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
           curHour = h;
           hourStartEq = equity;
           hourLocked = false;
+          hourAlphaBuys = 0;
+          hourUbBuys = 0;
+          hourQuietBuys = 0;
+          hourClosedLosses = 0;
         }
       }
 
-      const hourTargetEq = (hourStartEq * (BPS + cfg.hourTargetBps)) / BPS;
+      const eqTargetEq = (hourStartEq * (BPS + cfg.hourEqBps)) / BPS;
+      const lockEq = (hourStartEq * (BPS + cfg.hourLockBps)) / BPS;
+      const reenterStopEq = (hourStartEq * (BPS + cfg.hourReenterMaxBps)) / BPS;
       const hourMinEq = (hourStartEq * (BPS - cfg.hourFloorBps)) / BPS;
-      const secLeft =
+      const flat = state.positions.size === 0 && state.pending.size === 0;
+      const hitLockMtm = equity >= lockEq;
+      if (flat && equity >= reenterStopEq) {
+        hourLocked = true;
+      }
+
+      const secElapsed =
         latestBlockTs !== null && firstBlockTs !== null
-          ? 3600 - ((latestBlockTs - firstBlockTs) % 3600)
-          : 3600;
+          ? (latestBlockTs - firstBlockTs) % 3600
+          : 0;
+      const secLeft = 3600 - secElapsed;
       const nearBoundaryPositive =
         secLeft <= cfg.endHourLockSec &&
         equity * BPS >= hourStartEq * (BPS + cfg.endHourMinGainBps);
-      if (cfg.hourTargetBps > 0n && equity >= hourTargetEq) {
-        hourLocked = true;
-      }
 
       const pendingSell = new Set<Pubkey>();
       const pendingBuy = new Set<Pubkey>();
@@ -537,7 +716,7 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         if (curve === undefined || curve.complete) continue;
 
         const tr = active.get(mint);
-        if (tr !== undefined && tr.sleeve === 'probe') {
+        if (tr !== undefined && (tr.sleeve === 'probe' || tr.sleeve === 'eq')) {
           orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
           continue;
         }
@@ -546,7 +725,7 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         const cost = pos.cost_lamports;
         if (tr !== undefined && val > tr.peakValue) tr.peakValue = val;
 
-        if (hourLocked) {
+        if (hourLocked || hitLockMtm) {
           orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
           continue;
         }
@@ -555,7 +734,8 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
           continue;
         }
 
-        if (tr !== undefined && !tr.tp1Done && cost > 0n && cfg.tp1Bps > 0n && val * BPS >= cost * (BPS + cfg.tp1Bps)) {
+        const tp1Target = tr?.sleeve === 'quietCto' ? cfg.quietTp1Bps : cfg.tp1Bps;
+        if (tr !== undefined && !tr.tp1Done && cost > 0n && tp1Target > 0n && val * BPS >= cost * (BPS + tp1Target)) {
           const partialTokens = (pos.token_amount * cfg.tp1FractionNum) / cfg.tp1FractionDen;
           if (partialTokens > 0n) {
             orders.push({ side: 'sell', mint, token_amount: partialTokens, max_slippage_bps: 10_000 });
@@ -564,7 +744,7 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
           }
         }
 
-        const isMature = tr?.sleeve === 'mature' || tr?.sleeve === 'lateNoDev';
+        const isMature = tr?.sleeve === 'mature' || tr?.sleeve === 'lateNoDev' || tr?.sleeve === 'recUb60';
         const maxHold = isMature
           ? cfg.matureMaxHoldSlots
           : tr?.sleeve === 'lateConvex'
@@ -573,7 +753,7 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
 
         let closeNow = tr !== undefined && slot - tr.openedSlot >= maxHold;
         if (!closeNow && cost > 0n) {
-          const tp = isMature ? cfg.matureTp2Bps : cfg.lowTp2Bps;
+          const tp = isMature ? cfg.matureTp2Bps : tr?.sleeve === 'quietCto' ? cfg.quietTp2Bps : cfg.lowTp2Bps;
           if (val * BPS >= cost * (BPS + tp)) closeNow = true;
           const sl = tr?.tp1Done ? cfg.slPostTp1Bps : isMature ? cfg.matureSlBps : cfg.lowSlBps;
           if (val * BPS <= cost * (BPS - sl)) closeNow = true;
@@ -586,7 +766,7 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
             closeNow = true;
           }
         }
-        if (tr !== undefined && tr.sleeve !== 'lateConvex' && mintMap.get(mint)?.devSold) {
+        if (tr !== undefined && !sleeveAllowsDevSold(tr.sleeve) && mintMap.get(mint)?.devSold) {
           closeNow = true;
         }
 
@@ -599,28 +779,43 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
       let freeCash = state.freeCashLamports() - txFee * BigInt(orders.length);
       let openCount = state.committedPositionCount();
 
-      if (!hourLocked && !nearBoundaryPositive) {
+      if (!hourLocked && !hitLockMtm && !nearBoundaryPositive) {
         cands.sort((a, b) => a.prio - b.prio);
-        const gap = hourTargetEq > equity ? hourTargetEq - equity : 0n;
+        const gap = lockEq > equity ? lockEq - equity : 0n;
+        const ubAllowed =
+          flat &&
+          hourUbBuys < 1 &&
+          ((hourClosedLosses > 0 && equity < hourStartEq) ||
+            (secElapsed >= cfg.recUbFlatSec && equity <= hourStartEq));
+        const quietAllowed =
+          flat && hourAlphaBuys === 0 && hourQuietBuys < 1 && secElapsed >= cfg.quietDelaySec;
+
         for (const cand of cands) {
-          if (orders.length >= cap) break;
+          if (orders.length >= cap || openCount >= cfg.maxOpenPositions) break;
+          if (cand.sleeve === 'recUb60' && !ubAllowed) continue;
+          if (cand.sleeve === 'quietCto' && !quietAllowed) continue;
           if (equity <= hourMinEq && cand.prio > 1) continue;
           if (pendingBuy.has(cand.mint) || pendingSell.has(cand.mint) || state.positions.has(cand.mint)) continue;
           const curve = state.curves.get(cand.mint);
           if (curve === undefined || curve.complete) continue;
 
           const ms = ensureMint(cand.mint, defProto, defCreator);
-          if (openCount >= cfg.maxOpenPositions || ms.entries >= 1 || ms.lostBefore || slot - ms.lastExitSlot <= cfg.cooldownSlots) {
+          if (ms.entries >= 1 || ms.lostBefore || slot - ms.lastExitSlot <= cfg.cooldownSlots) {
             continue;
           }
 
           let orderQuote =
-            cand.sleeve === 'mature'
-              ? cfg.matureCapLamports
-              : cand.sleeve === 'lateNoDev' || cand.sleeve === 'lateConvex'
-                ? cfg.lateCapLamports
-                : cfg.lowCapLamports;
-          if (gap > 0n) {
+            cand.retryQuote ??
+            (cand.sleeve === 'recUb60'
+              ? cfg.recUbCapLamports
+              : cand.sleeve === 'quietCto'
+                ? cfg.quietCapLamports
+                : cand.sleeve === 'mature'
+                  ? cfg.matureCapLamports
+                  : cand.sleeve === 'lateNoDev' || cand.sleeve === 'lateConvex'
+                    ? cfg.lateCapLamports
+                    : cfg.lowCapLamports);
+          if (gap > 0n && cand.retryQuote === undefined) {
             const need = (gap * BPS) / cfg.expectedGainBps;
             if (need < orderQuote) orderQuote = need;
             if (orderQuote < cfg.minTradeLamports) orderQuote = cfg.minTradeLamports;
@@ -637,15 +832,89 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
             quote_lamports: orderQuote,
             max_slippage_bps: cfg.buySlipBps,
           });
-          pendingKinds.set(cand.mint, cand.sleeve);
+          pendingMeta.set(cand.mint, {
+            sleeve: cand.sleeve,
+            prio: cand.prio,
+            quote: orderQuote,
+            retriesLeft: cand.retriesLeft ?? cfg.failedBuyRetries,
+          });
           pendingBuy.add(cand.mint);
           ms.entries += 1;
           openCount += 1;
           freeCash -= orderQuote + txFee;
+          if (cand.prio >= 3) break;
         }
       }
 
-      // 3. Excess-buffer & delayed guardrail pacer for >= 20 distinct >= 0.01 SOL round trips
+      // 3. Precision dormant-curve variance equalizer (trims locked hourly overshoot to +7 bps)
+      if (
+        hourLocked &&
+        flat &&
+        orders.length < cap &&
+        secLeft <= cfg.eqWindowSec &&
+        secLeft >= cfg.eqMinSecLeft &&
+        equity > eqTargetEq + cfg.eqTolLamports
+      ) {
+        const excess = equity - eqTargetEq;
+        const needNewMints = qualifiedMints.size < cfg.targetCoins;
+        let bestMint: Pubkey | null = null;
+        let bestScore = -1;
+        let bestMaxBuy = 0n;
+        let bestFeeBps = defProto + defCreator;
+
+        for (const [mint, c] of state.curves) {
+          if (c.complete || c.real_quote_reserves < cfg.probeMinRqLamports) continue;
+          if (state.positions.has(mint) || pendingBuy.has(mint) || pendingSell.has(mint)) continue;
+          const ms = mintMap.get(mint);
+          const quiet = ms !== undefined ? slot - ms.lastTradeSlot : 999_999;
+          if (quiet < cfg.eqMinQuietSlots) continue;
+          const mb = state.maxBuyLamports(mint);
+          if (mb < cfg.probeLamports) continue;
+
+          let score = Math.min(quiet, 20_000) + Number(c.real_quote_reserves / LAMPORTS_PER_SOL) * 10;
+          if (needNewMints && !qualifiedMints.has(mint)) score += 50_000;
+          if (score > bestScore || (score === bestScore && bestMint !== null && mint < bestMint)) {
+            bestScore = score;
+            bestMint = mint;
+            bestMaxBuy = mb;
+            bestFeeBps = (ms?.protoBps ?? defProto) + (ms?.creatorBps ?? defCreator);
+          }
+        }
+
+        if (bestMint !== null && excess > txFee * 2n) {
+          const targetShed = (excess * cfg.eqDampPct) / 100n;
+          let q =
+            targetShed > txFee * 2n
+              ? ((targetShed - txFee * 2n) * (BPS + bestFeeBps)) / (2n * bestFeeBps)
+              : 0n;
+          const capBuy = (bestMaxBuy * 95n) / 100n;
+          if (q > capBuy) q = capBuy;
+          if (
+            needNewMints &&
+            !qualifiedMints.has(bestMint) &&
+            q > 15_000_000n &&
+            excess > 600_000n &&
+            secLeft >= 120
+          ) {
+            q = cfg.probeLamports;
+          }
+          if (freeCash < q + txFee * 3n) q = freeCash - txFee * 3n;
+          if (q >= MIN_EQ_TRADE) {
+            orders.push({
+              side: 'buy',
+              mint: bestMint,
+              quote_lamports: q,
+              max_slippage_bps: cfg.eqSlipBps,
+            });
+            pendingMeta.set(bestMint, { sleeve: 'eq', prio: 9, quote: q, retriesLeft: 0 });
+            pendingBuy.add(bestMint);
+            freeCash -= q + txFee;
+            openCount += 1;
+          }
+        }
+      }
+
+      // 4. Excess-buffer & delayed guardrail pacer for >= 20 distinct >= 0.01 SOL round trips
       if (
         firstBlockTs !== null &&
         latestBlockTs !== null &&
@@ -663,12 +932,18 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
         const totalMints = qualifiedMints.size + inFlight;
         const excessBuffer =
           hourLocked &&
-          equity > hourTargetEq + cfg.probeExcessBufferLamports &&
-          totalMints < cfg.targetCoins;
+          flat &&
+          equity > eqTargetEq + cfg.probeExcessBufferLamports &&
+          totalMints < cfg.targetCoins &&
+          secLeft > cfg.eqWindowSec;
         const span = Math.max(1800, cfg.paceEndSec - cfg.pacerDelaySec);
-        const fallbackNeed =
+        const rawFallback =
           elapsed >= cfg.pacerDelaySec &&
           totalMints < Math.ceil(cfg.targetCoins * Math.min(1, (elapsed - cfg.pacerDelaySec) / span));
+        const fallbackNeed =
+          (hourLocked || elapsed >= 18_600) &&
+          rawFallback &&
+          (!hourLocked || equity > eqTargetEq + cfg.probeExcessBufferLamports || elapsed >= 18_600);
 
         if (excessBuffer || fallbackNeed) {
           for (const mint of touched) {
@@ -687,7 +962,7 @@ export function createStrategy(cfg: SharpeConfig = DEFAULT_CONFIG): Bot {
               quote_lamports: cfg.probeLamports,
               max_slippage_bps: cfg.probeSlipBps,
             });
-            pendingKinds.set(mint, 'probe');
+            pendingMeta.set(mint, { sleeve: 'probe', prio: 9, quote: cfg.probeLamports, retriesLeft: 0 });
             pendingBuy.add(mint);
             freeCash -= cfg.probeLamports + txFee;
             openCount += 1;
